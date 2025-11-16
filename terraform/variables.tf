@@ -1,0 +1,5 @@
+variable "london_metro_function_name" {
+  description = "Name of the Lambda function"
+  type        = string
+  default     = "get_gtfs_rt_data"
+}
