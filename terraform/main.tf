@@ -4,6 +4,11 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 5.0"
     }
+
+    null = {
+      source  = "hashicorp/null"
+      version = "~> 3.0"
+    }
   }
 }
 
@@ -79,6 +84,15 @@ data "aws_iam_policy_document" "london_metro_lambda_policy" {
     ]
     resources = ["arn:aws:firehose:*:*:deliverystream/london-metro-data-stream"] 
   }
+
+  statement {
+    effect = "Allow"
+    actions = [
+      "secretsmanager:GetSecretValue"
+    ]
+    resources = [aws_secretsmanager_secret.metro_db_credentials.arn]
+    
+  }
 }
 
 resource "aws_iam_policy" "london_metro_lambda_policy" {
@@ -91,6 +105,12 @@ resource "aws_iam_policy" "london_metro_lambda_policy" {
 resource "aws_iam_role_policy_attachment" "london_metro_lambda_policy-attach" {
   role       = aws_iam_role.london_metro_lambda_role.name
   policy_arn = aws_iam_policy.london_metro_lambda_policy.arn
+}
+
+#attaching vpc policy to lambda role
+resource "aws_iam_role_policy_attachment" "london_metro_vpc-attach" {
+  role       = aws_iam_role.london_metro_lambda_role.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
 
 # IAM role for eventbridge
@@ -131,17 +151,70 @@ resource "aws_iam_role_policy_attachment" "scheduler_policy-attach" {
   policy_arn = aws_iam_policy.scheduler_policy.arn
 }
 
+# Build psycopg2 Lambda layer since it requires native dependencies
+# This uses a null_resource to run a local-exec provisioner that builds the layer using a Docker container
+resource "null_resource" "build_psycopg2_layer" {
+  triggers = {
+    requirements = filemd5("${path.module}/layer_requirements.txt")
+    build_number = "2"
+  }
+
+  provisioner "local-exec" {
+    command = <<EOF
+      rm -rf layer_build psycopg2_layer.zip
+      mkdir -p layer_build
+      docker run --rm --platform linux/amd64 \
+        -v "${path.module}/layer_build:/output" \
+        --entrypoint /bin/bash \
+        public.ecr.aws/lambda/python:3.12 \
+        -c "mkdir -p /output/python && pip install psycopg2-binary==2.9.9 -t /output/python/"
+      cd layer_build && zip -r ../psycopg2_layer.zip python/ && cd ..
+      rm -rf layer_build
+    EOF
+    working_dir = path.module
+  }
+}
+
+# Create the Lambda layer
+resource "aws_lambda_layer_version" "psycopg2" {
+  filename            = "${path.module}/psycopg2_layer.zip"
+  layer_name          = "psycopg2-layer"
+  compatible_runtimes = ["python3.12"]
+  description         = "psycopg2-binary for PostgreSQL connections"
+  
+  depends_on = [null_resource.build_psycopg2_layer]
+}
 # Lambda function
 resource "aws_lambda_function" "london_gtfs_rt_feed" {
   filename         = "/Users/princeaker/Projects/realtime-la-metro/lambda/deployment_package.zip"
   function_name    = var.london_metro_function_name
   role             = aws_iam_role.london_metro_lambda_role.arn
+  memory_size      = 150
   handler          = "lambda_function.lambda_handler"
   runtime = "python3.12"
 
   source_code_hash = filebase64sha256("/Users/princeaker/Projects/realtime-la-metro/lambda/deployment_package.zip")
 
-  timeout = 30
+  #Could not install psycopg2 directly in the lambda package due to compatibility issues
+  # Using AWS Lambda Layer for psycopg2
+  layers = [aws_lambda_layer_version.psycopg2.arn]
+
+  timeout = 60
+
+  vpc_config {
+    subnet_ids         = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
+    security_group_ids = [aws_security_group.lambda_sg.id]
+  }
+
+  environment {
+    variables = {
+      FIREHOSE_STREAM_NAME = aws_kinesis_firehose_delivery_stream.london_metro_stream.name
+      DB_PROXY_ENDPOINT    = aws_db_proxy.metro_db_proxy.endpoint
+      DB_NAME              = aws_db_instance.london_metro_db.db_name
+      DB_USER              = aws_db_instance.london_metro_db.username
+      SECRET_ARN           = aws_secretsmanager_secret.metro_db_credentials.arn
+    }
+  }
 
   # Ensure IAM role and log group are ready
   depends_on = [
@@ -276,3 +349,264 @@ resource "aws_iam_role_policy" "firehose_policy" {
   })
 }
 
+resource "aws_vpc" "metro-vpc" {
+  cidr_block = "10.0.0.0/16"
+  enable_dns_support = true
+  enable_dns_hostnames = true
+
+  tags = {
+    Name = "metro_vpc"
+  }
+}
+
+resource "aws_subnet" "subnet-1" {
+  vpc_id     = aws_vpc.metro-vpc.id
+  cidr_block = "10.0.1.0/24"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "metro-public-subnet"
+  }
+}
+
+resource "aws_subnet" "private_subnet_1" {
+  vpc_id                  = aws_vpc.metro-vpc.id
+  cidr_block              = "10.0.2.0/24"
+  availability_zone       = "us-east-2a"
+  map_public_ip_on_launch = false
+
+  tags = {
+    Name = "metro-private-subnet-1"
+  }
+}
+
+resource "aws_subnet" "private_subnet_2" {
+  vpc_id                  = aws_vpc.metro-vpc.id
+  cidr_block              = "10.0.3.0/24"
+  availability_zone       = "us-east-2b"
+  map_public_ip_on_launch = false
+
+  tags = {
+    Name = "metro-private-subnet-2"
+  }
+}
+
+resource "aws_db_subnet_group" "metro_db_subnet_group" {
+  name       = "metro-db-subnet-group"
+  subnet_ids = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
+
+  tags = {
+    Name = "Metro DB Subnet Group"
+  }
+}
+
+
+# Create security group to act as a virtual firewall for the RDS instance
+# Controls which IP traffic is allowed to reach the database
+resource "aws_security_group" "lambda_sg" {
+  name        = "metro_lambda_security_group"
+  description = "Security group for London Metro Lambda function"
+  vpc_id = aws_vpc.metro-vpc.id
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = [aws_vpc.metro-vpc.cidr_block]
+  }
+
+  #Port 443 is used for HTTPS traffic. When your Lambda function makes API calls to AWS services 
+  #like Secrets Manager through a VPC endpoint, those calls use HTTPS (port 443)
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    self        = true  # Allow traffic from same security group
+  }
+  
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_db_instance" "london_metro_db" {
+  identifier = "london-metro-db-instance"
+  allocated_storage    = 20
+  db_name = "metrodb"
+  allow_major_version_upgrade = true
+  storage_type         = "gp2"
+  engine               = "postgres"
+  instance_class       = "db.t3.micro"
+  db_subnet_group_name = aws_db_subnet_group.metro_db_subnet_group.name
+  username             = "postgres_user"
+  password             = var.db_password
+  multi_az = false
+  port = 5432
+  skip_final_snapshot  = true
+
+  tags = {
+    Environment = "production"
+    Application = "london_metro"
+  }
+}
+
+resource "aws_internet_gateway" "metro-igw" {
+  vpc_id = aws_vpc.metro-vpc.id
+}
+
+resource "aws_route_table" "lambda_rt" {
+  vpc_id = aws_vpc.metro-vpc.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.metro-igw.id
+  }
+
+  tags = {
+    Name = "basic route"
+  }
+}
+resource "aws_route_table_association" "metro_public" {
+  subnet_id      = aws_subnet.subnet-1.id
+  route_table_id = aws_route_table.lambda_rt.id
+}
+
+resource "aws_eip" "lambda_eip" {
+  domain   = "vpc"
+
+  tags = {
+    Name = "metro lambda EIP"
+  }
+}
+
+resource "aws_nat_gateway" "metro-nat-gw" {
+  # do more research to understand elastic ip allocation
+  allocation_id = aws_eip.lambda_eip.id
+  subnet_id     = aws_subnet.subnet-1.id
+  tags = {
+    Name = "gw NAT"
+  }
+
+  # To ensure proper ordering, it is recommended to add an explicit dependency
+  # on the Internet Gateway for the VPC.
+  depends_on = [aws_internet_gateway.metro-igw]
+}
+
+resource "aws_route_table" "nat_rt" {
+  vpc_id = aws_vpc.metro-vpc.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.metro-nat-gw.id
+  }
+}
+
+resource "aws_route_table_association" "metro_private_1" {
+  subnet_id      = aws_subnet.private_subnet_1.id
+  route_table_id = aws_route_table.nat_rt.id
+}
+
+resource "aws_route_table_association" "metro_private_2" {
+  subnet_id      = aws_subnet.private_subnet_2.id
+  route_table_id = aws_route_table.nat_rt.id
+}
+
+# VPC endpoint for Secrets Manager needed for RDS Proxy authentication
+resource "aws_vpc_endpoint" "metro_vpc_endpoint" {
+  vpc_id       = aws_vpc.metro-vpc.id
+  subnet_ids = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
+  service_name = "com.amazonaws.us-east-2.secretsmanager"
+  vpc_endpoint_type = "Interface"
+
+  security_group_ids = [aws_security_group.lambda_sg.id]
+
+  private_dns_enabled = true
+}
+
+# Secrets Manager secret to store the RDS instance password
+resource "aws_secretsmanager_secret" "metro_db_credentials" {
+  name = "metro_db_secret"
+  description = "Credentials for London Metro RDS instance"
+}
+
+# Create dedicated role for DB Proxy
+resource "aws_iam_role" "db_proxy_role" {
+  name = "db-proxy-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "rds.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "db_proxy_secrets_policy" {
+  name = "db-proxy-secrets-policy"
+  role = aws_iam_role.db_proxy_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "secretsmanager:GetSecretValue"
+        ]
+        Resource = aws_secretsmanager_secret.metro_db_credentials.arn
+      }
+    ]
+  })
+}
+
+# The following resource blocks are required to tie the proxy to the RDS instance
+resource "aws_db_proxy" "metro_db_proxy" {
+  name                   = "metro-db-proxy"
+  debug_logging          = true
+  engine_family          = "POSTGRESQL"
+  require_tls            = true
+  role_arn               = aws_iam_role.db_proxy_role.arn
+  vpc_security_group_ids = [aws_security_group.lambda_sg.id]
+  vpc_subnet_ids         = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
+
+  auth {
+    auth_scheme = "SECRETS"
+    description = "example"
+    iam_auth    = "DISABLED"
+    secret_arn = aws_secretsmanager_secret.metro_db_credentials.arn
+
+  }
+
+  tags = {
+    Name = "basic db proxy"
+
+  }
+}
+
+resource "aws_db_proxy_default_target_group" "metro_db_proxy_target_group" {
+  db_proxy_name = aws_db_proxy.metro_db_proxy.name
+
+  connection_pool_config {
+    max_connections_percent       = 100
+    max_idle_connections_percent  = 50
+    connection_borrow_timeout     = 120
+    session_pinning_filters       = []
+  }
+
+  depends_on = [aws_db_instance.london_metro_db]
+}
+
+resource "aws_db_proxy_target" "metro_db_proxy_target" {
+  db_proxy_name     = aws_db_proxy.metro_db_proxy.name
+  target_group_name = aws_db_proxy_default_target_group.metro_db_proxy_target_group.name
+  db_instance_identifier = aws_db_instance.london_metro_db.identifier
+}

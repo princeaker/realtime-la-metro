@@ -208,6 +208,13 @@ __marimo__/
 
 # Terraform
 .terraform/
-
+layer_requirements.txt
+terraform.tfvars
 # Lambda
 lambda/package/
+
+# Scripts
+scripts/
+
+# python-build
+python/
