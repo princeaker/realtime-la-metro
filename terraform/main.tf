@@ -447,6 +447,8 @@ resource "aws_db_instance" "london_metro_db" {
   port = 5432
   skip_final_snapshot  = true
 
+  enabled_cloudwatch_logs_exports = ["postgresql"]
+
   tags = {
     Environment = "production"
     Application = "london_metro"
@@ -514,22 +516,33 @@ resource "aws_route_table_association" "metro_private_2" {
   route_table_id = aws_route_table.nat_rt.id
 }
 
-# VPC endpoint for Secrets Manager needed for RDS Proxy authentication
-resource "aws_vpc_endpoint" "metro_vpc_endpoint" {
-  vpc_id       = aws_vpc.metro-vpc.id
-  subnet_ids = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
-  service_name = "com.amazonaws.us-east-2.secretsmanager"
-  vpc_endpoint_type = "Interface"
 
-  security_group_ids = [aws_security_group.lambda_sg.id]
+# db proxy security grouop
+resource "aws_security_group" "db_sg" {
+  name        = "metro_db_proxy_sg"
+  vpc_id = aws_vpc.metro-vpc.id
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = [aws_vpc.metro-vpc.cidr_block]
+  }
 
-  private_dns_enabled = true
-}
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.bastion_sg.id]
+    description     = "PostgreSQL from bastion"
+  }
 
-# Secrets Manager secret to store the RDS instance password
-resource "aws_secretsmanager_secret" "metro_db_credentials" {
-  name = "metro_db_secret"
-  description = "Credentials for London Metro RDS instance"
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+    description = "Allow all outbound"
+  }
 }
 
 # Create dedicated role for DB Proxy
@@ -575,7 +588,7 @@ resource "aws_db_proxy" "metro_db_proxy" {
   engine_family          = "POSTGRESQL"
   require_tls            = true
   role_arn               = aws_iam_role.db_proxy_role.arn
-  vpc_security_group_ids = [aws_security_group.lambda_sg.id]
+  vpc_security_group_ids = [aws_security_group.db_sg.id]
   vpc_subnet_ids         = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
 
   auth {
@@ -590,6 +603,24 @@ resource "aws_db_proxy" "metro_db_proxy" {
     Name = "basic db proxy"
 
   }
+}
+
+# VPC endpoint for Secrets Manager needed for RDS Proxy authentication
+resource "aws_vpc_endpoint" "metro_vpc_endpoint" {
+  vpc_id       = aws_vpc.metro-vpc.id
+  subnet_ids = [aws_subnet.private_subnet_1.id, aws_subnet.private_subnet_2.id]
+  service_name = "com.amazonaws.us-east-2.secretsmanager"
+  vpc_endpoint_type = "Interface"
+
+  security_group_ids = [aws_security_group.lambda_sg.id, aws_security_group.db_sg.id]
+
+  private_dns_enabled = true
+}
+
+# Secrets Manager secret to store the RDS instance password
+resource "aws_secretsmanager_secret" "metro_db_credentials" {
+  name = "metro_db_secret"
+  description = "Credentials for London Metro RDS instance"
 }
 
 resource "aws_db_proxy_default_target_group" "metro_db_proxy_target_group" {
@@ -609,4 +640,63 @@ resource "aws_db_proxy_target" "metro_db_proxy_target" {
   db_proxy_name     = aws_db_proxy.metro_db_proxy.name
   target_group_name = aws_db_proxy_default_target_group.metro_db_proxy_target_group.name
   db_instance_identifier = aws_db_instance.london_metro_db.identifier
+}
+
+resource "aws_security_group" "bastion_sg" {
+  name       = "metro_bastion_security_group"
+  vpc_id     = aws_vpc.metro-vpc.id
+  description = "Security group for Metro Bastion Host"
+
+  ingress {
+    from_port = 22
+    to_port   = 22
+    protocol  = "tcp"
+    cidr_blocks = [var.bastion_allowed_ip_cidr]
+  }
+
+  egress {
+    from_port = 0
+    to_port = 0
+    protocol = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  tags = {
+    Name = "metro-bastion-sg"
+  }
+
+}
+
+data "aws_ami" "amazon_linux_2023" {
+  most_recent = true
+
+  owners = ["amazon"]
+  filter {
+    name   = "name"
+    values = ["al2023-ami-*-x86_64"]
+  }
+
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
+
+  filter {
+    name = "architecture"
+    values = ["x86_64"]
+  }
+}
+
+resource "aws_instance" "bastion_host" {
+  ami           = data.aws_ami.amazon_linux_2023.id
+  instance_type = "t2.micro"
+  key_name      = var.bastion_key_pair_name
+  subnet_id     = aws_subnet.subnet-1.id
+
+  vpc_security_group_ids = [aws_security_group.bastion_sg.id]
+  associate_public_ip_address = true
+
+  tags = {
+    Name = "metro-bastion-host"
+  }
 }

@@ -149,17 +149,11 @@ def get_vehicle_positions():
 
 def insert_vehicle_postions_to_db(conn, vehicle_positions):
     vehicle_positions_table_string = """
-    Create table if not exists vehicle_positions (vehicle_id VARCHAR(10) PRIMARY KEY,
-    trip_id VARCHAR(10),
-    route_id VARCHAR(10),
-    start_date DATE,
-    occupancy_status VARCHAR(20),
-    occupancy_percentage INT,
-    latitude FLOAT,
-    longitude FLOAT,
-    speed FLOAT);
+    Create table if not exists raw.vehicle_positions (
+        id SERIAL PRIMARY KEY,
+        ingestion_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        payload JSONB;
 
-    
     """
     with conn.cursor() as cursor:
         cursor.execute(vehicle_positions_table_string)

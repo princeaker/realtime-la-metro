@@ -215,6 +215,7 @@ lambda/package/
 
 # Scripts
 scripts/
+bastion-key.pem
 
 # python-build
 python/
